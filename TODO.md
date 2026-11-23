@@ -164,7 +164,7 @@ See [Phase 3 Computer Vision Guide](docs/development/PHASE_03_COMPUTER_VISION.md
 - [x] Add camera device selection and test unavailable-device handling.
 - [ ] Test switching between two physical cameras.
 - [x] Verify camera stops when a session ends.
-- [x] Verify camera stops when a session is paused.
+- [x] Verify camera stops on manual/head/phone pause and stays on during face-absence pause for automatic return.
 - [x] Verify camera stops on route changes and component unmount.
 - [x] Test that page refresh stops capture and requires sign-in again.
 - [ ] Repeat camera permission and lifecycle checks with a physical camera.
@@ -223,6 +223,10 @@ See [Phase 3 Computer Vision Guide](docs/development/PHASE_03_COMPUTER_VISION.md
 
 - [x] Define **provisional camera-observed event** rules, explicitly separate from validated distractions.
 - [x] Detect a missing face across two processed observations as a prompt provisional warning.
+- [x] Require two face-present samples before starting the server timer.
+- [x] Pause the owned server interval after two missing-face samples, excluding a bounded observed absence interval.
+- [x] Keep the camera on during face-absence pause and resume automatically after two face-present samples.
+- [x] Test initial gating, one missed frame, sustained absence, automatic return, ownership, validation, and repeated transitions.
 - [x] Detect a turned head across two processed observations as a prompt provisional warning.
 - [x] Add a browser-local visible-phone detector prototype and warn after two qualifying observations.
 - [ ] Evaluate looking-away events.

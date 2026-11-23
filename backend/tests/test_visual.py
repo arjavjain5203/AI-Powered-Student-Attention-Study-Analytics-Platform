@@ -49,6 +49,47 @@ def test_prompt_visual_warning_pauses_session_and_preserves_ownership(client):
     assert client.delete(f"{url}/visual-records", headers=a).json()["deleted_event_count"] == 2
 
 
+def test_face_absence_closes_interval_and_allows_camera_return(client):
+    from bson import ObjectId
+    from app.main import get_db, utcnow
+
+    owner = register(client, "presence-owner@example.com")
+    other = register(client, "presence-other@example.com")
+    sid = client.post("/api/sessions", headers=owner,
+                      json={"subject": "Biology", "camera_required": True}).json()["id"]
+    url = f"/api/sessions/{sid}"
+    payload = {"algorithm_version": "face-presence-head-orientation-v1", "observed_absence_ms": 1000}
+    assert client.post(f"{url}/face-absence", headers=owner, json=payload).status_code == 409
+    assert client.post(f"{url}/visual-consent", headers=owner).status_code == 200
+    assert client.post(f"{url}/activate", headers=owner).status_code == 200
+    assert client.post(f"{url}/face-absence", headers=other, json=payload).status_code == 404
+    assert client.post(f"{url}/face-absence", headers=owner,
+                       json={**payload, "observed_absence_ms": 1501}).status_code == 422
+    assert client.post(f"{url}/face-absence", headers=owner,
+                       json={**payload, "algorithm_version": "wrong"}).status_code == 422
+    db = client.app.dependency_overrides[get_db]()
+    db.sessions.update_one({"_id": ObjectId(sid)}, {"$set": {"active_since": utcnow() - timedelta(seconds=10)}})
+    absence = client.post(f"{url}/face-absence", headers=owner, json=payload)
+    assert absence.status_code == 201, absence.text
+    assert absence.json()["session"]["status"] == "paused"
+    assert absence.json()["session"]["pause_reason"] == "face_absent"
+    stored = db.sessions.find_one({"_id": ObjectId(sid)})
+    assert 8 <= stored["active_seconds"] <= 10
+    assert len(stored["active_intervals"]) == 1
+    assert 0.5 <= (utcnow() - stored["active_intervals"][0]["ended_at"]).total_seconds() <= 1.5
+    assert len(client.get(f"{url}/visual-events", headers=owner).json()) == 1
+    assert client.post(f"{url}/face-absence", headers=owner, json=payload).status_code == 409
+    assert client.post(f"{url}/false-alarms", headers=owner,
+                       data={"category": "face_not_visible"}).status_code == 201
+    assert client.post(f"{url}/visual-consent", headers=owner).status_code == 200
+    resumed = client.post(f"{url}/status/resume", headers=owner)
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "active"
+    assert resumed.json()["pause_reason"] is None
+    assert client.post(f"{url}/status/pause", headers=owner).json()["pause_reason"] == "manual"
+    assert len(db.sessions.find_one({"_id": ObjectId(sid)})["active_intervals"]) == 2
+
+
 def test_visual_consent_validation_ownership_expiry_and_deletion(client):
     a = register(client, "visual-a@example.com")
     b = register(client, "visual-b@example.com")

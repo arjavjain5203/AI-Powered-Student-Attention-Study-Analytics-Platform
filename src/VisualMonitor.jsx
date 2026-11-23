@@ -2,7 +2,18 @@ import React, { useEffect, useRef, useState } from 'react'
 import { api } from './api'
 import { addSample, cameraWarning, emptyWindow } from './visualSignals'
 
-export default function VisualMonitor({ sessionId, token, sessionStatus, session, alarm, timerText, onReady, onStopped, onEvent, onPause, onEnd, canStart = true }) {
+async function recentClip(run) {
+  if (run.recorder?.state === 'recording') {
+    await new Promise(resolve => {
+      const timeout = setTimeout(resolve, 150)
+      run.recorder.addEventListener('dataavailable', () => { clearTimeout(timeout); resolve() }, { once: true })
+      run.recorder.requestData()
+    })
+  }
+  return run.chunks.length ? new Blob(run.chunks, { type: 'video/webm' }) : null
+}
+
+export default function VisualMonitor({ sessionId, token, sessionStatus, session, alarm, timerText, onReady, onStopped, onEvent, onFaceAbsent, onFaceReturned, onPause, onEnd, canStart = true }) {
   const video = useRef(null)
   const runtime = useRef(null)
   const [state, setState] = useState('off')
@@ -45,10 +56,13 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
   }, [sessionId, token])
 
   useEffect(() => {
-    if (sessionStatus !== 'active' && runtime.current && state === 'on') {
+    if (sessionStatus !== 'active' && runtime.current && state === 'on' && session.pause_reason !== 'face_absent') {
       cleanup(); setState('off'); setMessage('Monitoring paused with the study session.')
     }
-  }, [sessionStatus])
+    if (sessionStatus === 'paused' && runtime.current?.facePaused && session.pause_reason !== 'face_absent') {
+      cleanup(); setState('off'); setMessage('Monitoring paused with the study session.')
+    }
+  }, [sessionStatus, session.pause_reason])
 
   useEffect(() => {
     const onHidden = () => {
@@ -75,7 +89,9 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
     const run = { stream: null, landmarker: null, objectDetector: null, sampleTimer: null, uploadTimer: null,
       consented: false, window: emptyWindow(), inferenceMs: 0, inferenceCount: 0,
       uploading: false, uploadController: null, recorder: null, recordTimer: null, chunks: [],
-      warningCategory: null, warningCount: 0, alerting: false }
+      warningCategory: null, warningCount: 0, alerting: false,
+      activated: false, facePaused: false, transitioning: false,
+      faceSeenCount: 0, faceMissingCount: 0, firstMissingAt: null, unreadyCount: 0 }
     runtime.current = run
     try {
       run.stream = await navigator.mediaDevices.getUserMedia({ video: {
@@ -118,26 +134,112 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
         startSegment()
         run.recordTimer = setInterval(() => { if (run.recorder?.state === 'recording') run.recorder.stop() }, 8000)
       }
-      await onReady?.()
-      if (runtime.current !== run) return
-      setState('on'); setMessage('Camera monitoring is on. Face, head and visible-phone warnings are provisional. Only derived counts and warnings leave this browser.')
+      setState('waiting_face')
+      setMessage('Camera is ready. Position your face in view to start the study timer.')
       run.sampleTimer = setInterval(() => {
-        if (runtime.current !== run || run.alerting) return
+        if (runtime.current !== run || run.alerting || run.transitioning) return
         if (!run.stream.getVideoTracks().some(track => track.readyState === 'live')) {
           cleanup().then(() => onStopped?.()); setState('error'); setMessage('Camera signal was lost. Monitoring stopped.'); return
         }
         try {
-          if (!video.current || video.current.readyState < 2) { addSample(run.window, null, false); return }
+          if (!video.current || video.current.readyState < 2) {
+            run.unreadyCount += 1
+            if (run.unreadyCount >= 2) {
+              cleanup().then(() => onStopped?.()); setState('error'); setMessage('Camera frames stopped. The study timer was paused.')
+            }
+            return
+          }
+          run.unreadyCount = 0
           const started = performance.now()
           const result = run.landmarker.detectForVideo(video.current, started)
           const landmarks = result.faceLandmarks?.[0] || null
-          addSample(run.window, landmarks)
           const objects = run.objectDetector.detectForVideo(video.current, performance.now())
           run.inferenceMs += performance.now() - started
           run.inferenceCount += 1
+          const qaFace = import.meta.env.VITE_ENABLE_SYNTHETIC_SIGNALS === 'true' ? window.__focusAtlasQaFacePresent : undefined
+          const qaMissOnce = import.meta.env.VITE_ENABLE_SYNTHETIC_SIGNALS === 'true' && window.__focusAtlasQaMissOnce === true
+          if (qaMissOnce) window.__focusAtlasQaMissOnce = false
+          const facePresent = qaMissOnce ? false : typeof qaFace === 'boolean' ? qaFace : Boolean(landmarks?.length)
+          run.faceSeenCount = facePresent ? run.faceSeenCount + 1 : 0
+          if (!run.activated) {
+            if (run.faceSeenCount >= 2) {
+              run.transitioning = true
+              ;(async () => {
+                try {
+                  await onReady?.()
+                  if (runtime.current !== run) return
+                  run.activated = true
+                  run.window = emptyWindow()
+                  setState('on')
+                  setMessage('Face detected. Study timer running; camera observations remain provisional.')
+                } catch (error) {
+                  if (runtime.current === run) {
+                    cleanup().then(() => onStopped?.()); setState('error')
+                    setMessage(`Could not start the study timer: ${error.message}`)
+                  }
+                } finally { run.transitioning = false }
+              })()
+            }
+            return
+          }
+          if (run.facePaused) {
+            if (run.faceSeenCount >= 2) {
+              run.transitioning = true
+              ;(async () => {
+                try {
+                  await onFaceReturned?.()
+                  if (runtime.current !== run) return
+                  run.facePaused = false
+                  run.window = emptyWindow()
+                  run.faceMissingCount = 0
+                  setState('on')
+                  setMessage('Face detected again. Study timer resumed.')
+                } catch (error) {
+                  if (runtime.current === run) {
+                    cleanup().then(() => onStopped?.()); setState('error')
+                    setMessage(`Could not resume after face return: ${error.message}`)
+                  }
+                } finally { run.transitioning = false }
+              })()
+            }
+            return
+          }
+          addSample(run.window, landmarks)
+          if (!facePresent) {
+            if (!run.faceMissingCount) run.firstMissingAt = started
+            run.faceMissingCount += 1
+            if (run.faceMissingCount >= 2) {
+              run.transitioning = true
+              ;(async () => {
+                try {
+                  run.uploadController?.abort()
+                  const clip = await recentClip(run)
+                  const event = await api(`/api/sessions/${sessionId}/face-absence`, {token, method: 'POST', body: {
+                    algorithm_version: 'face-presence-head-orientation-v1',
+                    observed_absence_ms: Math.min(1500, Math.max(0, Math.round(performance.now() - run.firstMissingAt))),
+                  }})
+                  if (runtime.current !== run) return
+                  run.facePaused = true
+                  run.window = emptyWindow()
+                  setState('face_paused')
+                  setEvents(previous => [event, ...previous].slice(0, 100))
+                  setMessage('Face not visible. The study timer is paused and will resume when your face returns.')
+                  onFaceAbsent?.({category: 'face_not_visible', clip, session: event.session})
+                } catch (error) {
+                  if (runtime.current === run) {
+                    cleanup().then(() => onStopped?.()); setState('error')
+                    setMessage(`Could not pause for face absence: ${error.message}`)
+                  }
+                } finally { run.transitioning = false }
+              })()
+            }
+            return
+          }
+          run.faceMissingCount = 0
+          run.firstMissingAt = null
           // QA-only injection is compiled out of normal builds; it exercises timer/API warning flows.
           const category = import.meta.env.VITE_ENABLE_SYNTHETIC_SIGNALS === 'true'
-            ? (window.__focusAtlasQaCategory || cameraWarning(landmarks, objects.detections))
+            ? (window.__focusAtlasQaCategory || (qaFace === true && !landmarks ? null : cameraWarning(landmarks, objects.detections)))
             : cameraWarning(landmarks, objects.detections)
           run.warningCount = category && category === run.warningCategory ? run.warningCount + 1 : category ? 1 : 0
           run.warningCategory = category
@@ -145,14 +247,7 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
             run.alerting = true
             ;(async () => {
               try {
-                if (run.recorder?.state === 'recording') {
-                  await new Promise(resolve => {
-                    const timeout = setTimeout(resolve, 150)
-                    run.recorder.addEventListener('dataavailable', () => { clearTimeout(timeout); resolve() }, { once: true })
-                    run.recorder.requestData()
-                  })
-                }
-                const clip = run.chunks.length ? new Blob(run.chunks, { type: 'video/webm' }) : null
+                const clip = await recentClip(run)
                 const event = await api(`/api/sessions/${sessionId}/visual-events`, { token, method: 'POST', body: {
                   category, algorithm_version: category === 'phone_visible'
                     ? 'mediapipe-efficientdet-lite0-v1' : 'face-presence-head-orientation-v1',
@@ -179,7 +274,7 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
         }
       }, 500)
       run.uploadTimer = setInterval(async () => {
-        if (runtime.current !== run || run.uploading || run.alerting) return
+        if (runtime.current !== run || run.uploading || run.alerting || run.transitioning || !run.activated || run.facePaused || !run.window.total_samples) return
         const payload = run.window
         run.window = emptyWindow()
         run.uploading = true
@@ -194,7 +289,7 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
             run.inferenceMs = 0; run.inferenceCount = 0
           }
         } catch (error) {
-          if (runtime.current === run) { cleanup().then(() => onStopped?.()); setState('error'); setMessage(`Monitoring stopped: ${error.message}`) }
+          if (runtime.current === run && error.name !== 'AbortError') { cleanup().then(() => onStopped?.()); setState('error'); setMessage(`Monitoring stopped: ${error.message}`) }
         } finally { run.uploading = false; run.uploadController = null }
       }, 10000)
     } catch (error) {
@@ -224,11 +319,11 @@ export default function VisualMonitor({ sessionId, token, sessionStatus, session
 
   return <section className="card live-section visual-monitor"><div className="card-head"><h2>{session.subject}</h2><span className={'pill ' + (sessionStatus === 'active' ? 'green' : 'amber')}>{sessionStatus === 'active' ? 'Studying' : sessionStatus === 'awaiting_camera' ? 'Awaiting camera' : 'Paused'}</span></div>
     <p className="muted">{session.topic || 'Open study block'} · {session.goal_minutes}-minute goal · Camera signals are provisional observations.</p>
-    <div className="camera-stage"><video ref={video} autoPlay muted playsInline className="visual-preview" aria-label="Local camera preview" />{alarm && <div className="camera-banner">Camera warning: {alarm.category.replaceAll('_', ' ')} · timer paused</div>}<div className="camera-clock"><span>STUDY TIME</span><strong role="timer" aria-label="Active study session time">{timerText}</strong><small>{sessionStatus === 'active' ? 'Camera monitoring · live' : 'Paused time is excluded'}</small></div></div>
-    <div className="visual-actions">{state === 'on' || state === 'starting' ? <button className="secondary" onClick={stop}>Stop camera and pause</button> : <button className="primary" disabled={!canStart} onClick={() => start()}>{sessionStatus==='active'?'Restart camera':'Start camera and timer'}</button>}
+    <div className="camera-stage"><video ref={video} autoPlay muted playsInline className="visual-preview" aria-label="Local camera preview" />{alarm && <div className="camera-banner">Camera warning: {alarm.category.replaceAll('_', ' ')} · {sessionStatus === 'active' ? 'timer resumed' : 'timer paused'}</div>}<div className="camera-clock"><span>STUDY TIME</span><strong role="timer" aria-label="Active study session time">{timerText}</strong><small>{state === 'waiting_face' ? 'Waiting for face detection' : sessionStatus === 'active' ? 'Face visible · live' : state === 'face_paused' ? 'Face absent · timer paused' : 'Paused time is excluded'}</small></div></div>
+    <div className="visual-actions">{['on', 'starting', 'waiting_face', 'face_paused'].includes(state) ? <button className="secondary" onClick={stop}>Stop camera and pause</button> : <button className="primary" disabled={!canStart} onClick={() => start()}>{sessionStatus==='active'?'Restart camera':'Start camera and timer'}</button>}
       {sessionStatus === 'active' && <button className="secondary" onClick={onPause}>Pause</button>}
       <button className="danger-button" onClick={onEnd}>End session</button></div>
-    <p className="muted">The clock counts only while the camera is running. A visible phone, missing face or turned head can pause it; these warnings can be false. No frames or landmarks are uploaded automatically.</p>
+    <p className="muted">The clock starts after a face is detected, pauses after sustained face absence, and resumes after stable face presence returns. A visible phone or turned head can also pause it; all camera warnings are provisional. No frames or landmarks are uploaded automatically.</p>
     {devices.length > 1 && <label className="visual-device">Camera device<select aria-label="Camera device" value={deviceId} onChange={switchDevice}>
       {devices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Camera ${index + 1}`}</option>)}
     </select></label>}

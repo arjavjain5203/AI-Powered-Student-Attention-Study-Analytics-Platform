@@ -68,7 +68,22 @@ def test_real_mongo_api_roundtrip(monkeypatch):
             assert patterns.json()["baseline"]["status"] == "insufficient_history"
             assert patterns.json()["visual_attention_score"] is None
             assert http.get("/api/focus/plan", headers=auth).json()["score_source"] == "digital_engagement"
-            assert client[name].sessions.count_documents({}) == 1
+            camera = http.post("/api/sessions", headers=auth,
+                               json={"subject": "Biology", "camera_required": True})
+            assert camera.status_code == 201, camera.text
+            camera_id = camera.json()["id"]
+            camera_url = f"/api/sessions/{camera_id}"
+            assert http.post(f"{camera_url}/visual-consent", headers=auth).status_code == 200
+            assert http.post(f"{camera_url}/activate", headers=auth).status_code == 200
+            absence = http.post(f"{camera_url}/face-absence", headers=auth, json={
+                "algorithm_version": "face-presence-head-orientation-v1", "observed_absence_ms": 1000})
+            assert absence.status_code == 201, absence.text
+            assert absence.json()["session"]["pause_reason"] == "face_absent"
+            assert len(client[name].sessions.find_one({"_id": ObjectId(camera_id)})["active_intervals"]) <= 1
+            assert http.post(f"{camera_url}/visual-consent", headers=auth).status_code == 200
+            assert http.post(f"{camera_url}/status/resume", headers=auth).status_code == 200
+            assert http.post(f"{camera_url}/status/end", headers=auth).status_code == 200
+            assert client[name].sessions.count_documents({}) == 2
     finally:
         client.drop_database(name)
         client.close()

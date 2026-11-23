@@ -121,7 +121,7 @@ def reconcile_camera_session(db, session):
         stop_at = min(expiry or utcnow(), utcnow())
         elapsed = max(0, int((stop_at - session["active_since"]).total_seconds()))
         update = {"$set": {
-            "status": "paused", "active_since": None,
+            "status": "paused", "pause_reason": "camera_lease_expired", "active_since": None,
             "active_seconds": session.get("active_seconds", 0) + elapsed,
             "visual_consent_active": False, "visual_consent_expires_at": None}}
         interval = closed_interval(session, stop_at)
@@ -142,7 +142,8 @@ def session_out(session):
             "started_at": session["started_at"].isoformat(),
             "ended_at": session["ended_at"].isoformat() if session.get("ended_at") else None,
             "active_seconds": active_seconds, "estimated_focused_seconds": None,
-            "camera_required": session.get("camera_required", False)}
+            "camera_required": session.get("camera_required", False),
+            "pause_reason": session.get("pause_reason") if session["status"] == "paused" else None}
 
 
 class Register(BaseModel):
@@ -220,6 +221,12 @@ class VisualWarningCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     category: str = Field(pattern="^(face_not_visible|head_not_forward|phone_visible)$")
     algorithm_version: str = Field(pattern="^(face-presence-head-orientation-v1|mediapipe-efficientdet-lite0-v1)$")
+
+
+class FaceAbsenceCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    algorithm_version: str = Field(pattern="^face-presence-head-orientation-v1$")
+    observed_absence_ms: int = Field(ge=0, le=1500)
 
 
 def public_user(user):
@@ -330,12 +337,12 @@ def change_session(session_id: str, action: str, user=Depends(current_user), db=
         updates["active_seconds"] = session.get("active_seconds", 0) + max(0, int((now - session["active_since"]).total_seconds()))
     if action == "pause":
         updates.update(status="paused", active_since=None, visual_consent_active=False,
-                       visual_consent_expires_at=None)
+                       visual_consent_expires_at=None, pause_reason="manual")
     elif action == "resume":
-        updates.update(status="active", active_since=now)
+        updates.update(status="active", active_since=now, pause_reason=None)
     else:
         updates.update(status="ended", active_since=None, ended_at=now, visual_consent_active=False,
-                       visual_consent_expires_at=None)
+                       visual_consent_expires_at=None, pause_reason=None)
     update = {"$set": updates}
     if session["status"] == "active":
         interval = closed_interval(session, now)
@@ -359,7 +366,7 @@ def activate_camera_session(session_id: str, user=Depends(current_user), db=Depe
         raise HTTPException(409, "Current camera consent and awaiting session required")
     result = db.sessions.find_one_and_update({"_id": session["_id"], "user_id": str(user["_id"]),
                                               "status": "awaiting_camera"},
-                                             {"$set": {"status": "active", "active_since": now}},
+                                             {"$set": {"status": "active", "active_since": now, "pause_reason": None}},
                                              return_document=True)
     if not result:
         raise HTTPException(409, "Session changed; retry")
@@ -413,7 +420,7 @@ def revoke_visual_consent(session_id: str, user=Depends(current_user), db=Depend
     changes = {"visual_consent_active": False, "visual_consent_expires_at": None, "visual_revoked_at": now}
     update = {"$set": changes}
     if session.get("camera_required") and session["status"] == "active":
-        changes.update(status="paused", active_since=None,
+        changes.update(status="paused", pause_reason="camera_stopped", active_since=None,
                        active_seconds=session.get("active_seconds", 0) + max(0, int((now - session["active_since"]).total_seconds())))
         interval = closed_interval(session, now)
         if interval:
@@ -421,6 +428,40 @@ def revoke_visual_consent(session_id: str, user=Depends(current_user), db=Depend
     db.sessions.update_one({"_id": session["_id"], "user_id": str(user["_id"]),
                             "status": session["status"]}, update)
     return {"active": False}
+
+
+@app.post("/api/sessions/{session_id}/face-absence", status_code=201)
+def pause_for_face_absence(session_id: str, body: FaceAbsenceCreate,
+                           user=Depends(current_user), db=Depends(get_db)):
+    """Close the timed interval after a bounded, client-observed face absence."""
+    session = owned_session(db, user, session_id)
+    now = utcnow()
+    if (session["status"] != "active" or not session.get("camera_required") or
+            not session.get("visual_consent_active") or not session.get("visual_consent_expires_at") or
+            session["visual_consent_expires_at"] <= now):
+        raise HTTPException(409, "Active camera session and current consent required")
+    stop_at = max(session["active_since"], now - timedelta(milliseconds=body.observed_absence_ms))
+    interval = closed_interval(session, stop_at)
+    update = {"$set": {"status": "paused", "pause_reason": "face_absent", "active_since": None},
+              "$inc": {"active_seconds": max(0, int((stop_at - session["active_since"]).total_seconds()))}}
+    if interval:
+        update["$push"] = {"active_intervals": interval}
+    result = db.sessions.find_one_and_update(
+        {"_id": session["_id"], "user_id": str(user["_id"]), "status": "active",
+         "visual_consent_active": True, "visual_consent_expires_at": {"$gt": now}},
+        update, return_document=True)
+    if not result:
+        raise HTTPException(409, "Session changed; retry")
+    event = {"user_id": str(user["_id"]), "session_id": session_id,
+             "category": "face_not_visible", "occurred_at": now,
+             "expires_at": now + timedelta(days=90),
+             "source": "client_reported_provisional_camera",
+             "algorithm_version": body.algorithm_version,
+             "minimum_observed_seconds": body.observed_absence_ms / 1000}
+    db.visual_events.insert_one(event)
+    return {"category": event["category"], "occurred_at": now.isoformat(),
+            "source": event["source"], "minimum_observed_seconds": event["minimum_observed_seconds"],
+            "session": session_out(result)}
 
 
 @app.post("/api/sessions/{session_id}/visual-records", status_code=201)
@@ -468,7 +509,7 @@ def add_visual_warning(session_id: str, body: VisualWarningCreate,
              "source": "client_reported_provisional_camera", "algorithm_version": body.algorithm_version,
              "minimum_observed_seconds": 0.5}
     interval = closed_interval(session, now)
-    update = {"$set": {"status": "paused", "active_since": None, "visual_consent_active": False,
+    update = {"$set": {"status": "paused", "pause_reason": "camera_alert", "active_since": None, "visual_consent_active": False,
                        "visual_consent_expires_at": None},
               "$inc": {"active_seconds": max(0, int((now - session["active_since"]).total_seconds()))}}
     if interval:
